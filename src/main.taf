@@ -1,0 +1,796 @@
+ARGS
+<!(--samples)samples>
+<!(--outdir/-o)outdir>
+<(--threads/-t)threads>
+  2
+<(--assembler)assembler>
+  trinity
+<(--max-memory)max-memory>
+  4G
+<(--min-contig-len)min-contig-len>
+  200
+<(--ss-lib-type)ss-lib-type>
+  none
+<(--busco-lineage)busco-lineage>
+
+RUN
+<taffish>
+set -eu
+
+FLOW_NAME="rnaseq-denovo-assembly-flow"
+FLOW_VERSION="0.1.0-r1"
+
+samples_arg="::!(--samples)samples::"
+outdir_arg="::!(--outdir/-o)outdir::"
+threads="::(--threads/-t)threads::"
+assembler="::assembler::"
+max_memory="::max-memory::"
+min_contig_len="::min-contig-len::"
+ss_lib_type="::ss-lib-type::"
+busco_lineage_arg="::(--busco-lineage)busco-lineage::"
+trim_arg="::(--trim)trim?::"
+skip_fastqc_arg="::(--skip-fastqc)skip-fastqc?::"
+no_normalize_arg="::(--no-normalize)no-normalize?::"
+force_arg="::(--force)force?::"
+
+export threads sample_fastqc_dir read1 read2 fastp_html fastp_json clean_r1 clean_r2
+export max_memory trinity_output_dir trinity_script rnaspades_script rnaspades_outdir
+export left_reads right_reads single_reads min_contig_len assembled_raw assembled_filtered
+export busco_lineage_path busco_out_parent busco_out_name busco_download_path outdir reports_dir
+
+started_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+flow_log=""
+
+log() {
+    printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$FLOW_NAME" "$*" >&2
+    if [ -n "$flow_log" ]; then
+        printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$FLOW_NAME" "$*" >> "$flow_log"
+    fi
+}
+
+fail() {
+    log "ERROR: $*"
+    exit 1
+}
+
+sq() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+json_string() {
+    printf '%s' "$1" | awk '
+        BEGIN {
+            ORS = ""
+            bs = sprintf("%c", 92)
+            dq = sprintf("%c", 34)
+            tabc = sprintf("%c", 9)
+            cr = sprintf("%c", 13)
+            printf dq
+        }
+        {
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0, i, 1)
+                if (c == bs) {
+                    printf "%s%s", bs, bs
+                } else if (c == dq) {
+                    printf "%s%s", bs, dq
+                } else if (c == tabc) {
+                    printf "%st", bs
+                } else if (c == cr) {
+                    printf "%sr", bs
+                } else {
+                    printf "%s", c
+                }
+            }
+        }
+        END {
+            printf dq
+        }
+    '
+}
+
+resolve_path() {
+    path_value=$1
+    base_dir=$2
+    case "$path_value" in
+        /*) printf '%s\n' "$path_value" ;;
+        *) printf '%s/%s\n' "$base_dir" "$path_value" ;;
+    esac
+}
+
+is_true() {
+    case "$1" in
+        T|t|true|TRUE|True|1|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_positive_integer() {
+    awk -v x="$1" 'BEGIN { exit !(x ~ /^[1-9][0-9]*$/) }'
+}
+
+record_command() {
+    step_name=$1
+    cmd=$2
+    printf '\n# [%s]\n%s\n' "$step_name" "$cmd" >> "$commands_file"
+}
+
+append_comma() {
+    current=$1
+    item=$2
+    if [ -z "$current" ]; then
+        printf '%s\n' "$item"
+    else
+        printf '%s,%s\n' "$current" "$item"
+    fi
+}
+
+fastq_read_count() {
+    f=$1
+    case "$f" in
+        *.gz)
+            gzip -cd "$f" | awk 'END { if (NR % 4 != 0) exit 2; print NR / 4 }'
+            ;;
+        *)
+            awk 'END { if (NR % 4 != 0) exit 2; print NR / 4 }' "$f"
+            ;;
+    esac
+}
+
+memory_to_gb() {
+    value=$1
+    case "$value" in
+        *[Gg])
+            printf '%s\n' "$(printf '%s' "$value" | sed 's/[Gg]$//')"
+            ;;
+        *[Mm])
+            printf '%s\n' "$(printf '%s' "$value" | sed 's/[Mm]$//' | awk '{ printf "%d", ($1 + 1023) / 1024 }')"
+            ;;
+        *)
+            printf '%s\n' "$value"
+            ;;
+    esac
+}
+
+write_fasta_metrics() {
+    label=$1
+    fasta=$2
+    out=$3
+    lengths=$4
+    awk '
+        /^>/ {
+            if (seen) print len
+            seen = 1
+            len = 0
+            next
+        }
+        {
+            gsub(/[ \t\r\n]/, "")
+            len += length($0)
+        }
+        END {
+            if (seen) print len
+        }
+    ' "$fasta" > "$lengths"
+    count=$(awk 'NF { c++ } END { print c + 0 }' "$lengths")
+    if [ "$count" -eq 0 ]; then
+        printf '%s\ttranscript_count\t0\n' "$label" >> "$out"
+        printf '%s\ttotal_length\t0\n' "$label" >> "$out"
+        printf '%s\tmin_length\t0\n' "$label" >> "$out"
+        printf '%s\tmean_length\t0\n' "$label" >> "$out"
+        printf '%s\tmax_length\t0\n' "$label" >> "$out"
+        printf '%s\tn50\t0\n' "$label" >> "$out"
+        return
+    fi
+    total=$(awk '{ s += $1 } END { print s + 0 }' "$lengths")
+    min_len=$(sort -n "$lengths" | awk 'NR == 1 { print; exit }')
+    max_len=$(sort -nr "$lengths" | awk 'NR == 1 { print; exit }')
+    mean_len=$(awk -v s="$total" -v c="$count" 'BEGIN { if (c > 0) printf "%.2f", s / c; else print "0.00" }')
+    n50=$(sort -nr "$lengths" | awk -v half="$(awk -v s="$total" 'BEGIN { print s / 2 }')" '{ c += $1; if (c >= half) { print $1; exit } }')
+    printf '%s\ttranscript_count\t%s\n' "$label" "$count" >> "$out"
+    printf '%s\ttotal_length\t%s\n' "$label" "$total" >> "$out"
+    printf '%s\tmin_length\t%s\n' "$label" "$min_len" >> "$out"
+    printf '%s\tmean_length\t%s\n' "$label" "$mean_len" >> "$out"
+    printf '%s\tmax_length\t%s\n' "$label" "$max_len" >> "$out"
+    printf '%s\tn50\t%s\n' "$label" "$n50" >> "$out"
+}
+
+for core_cmd in awk cat chmod cp date dirname find grep gzip mkdir mv rm sed sh sort wc; do
+    command -v "$core_cmd" >/dev/null 2>&1 || fail "missing required shell utility: $core_cmd"
+done
+
+case "$assembler" in
+    trinity|rnaspades) ;;
+    *) fail "--assembler must be trinity or rnaspades: $assembler" ;;
+esac
+
+is_positive_integer "$threads" || fail "--threads must be a positive integer: $threads"
+is_positive_integer "$min_contig_len" || fail "--min-contig-len must be a positive integer: $min_contig_len"
+if [ "$assembler" = "trinity" ] && [ "$min_contig_len" -lt 100 ]; then
+    fail "Trinity requires --min-contig-len >= 100; got $min_contig_len"
+fi
+
+case "$ss_lib_type" in
+    none|F|R|FR|RF) ;;
+    *) fail "--ss-lib-type must be one of none, F, R, FR, RF: $ss_lib_type" ;;
+esac
+
+trim_flag=false
+skip_fastqc_flag=false
+no_normalize_flag=false
+is_true "$trim_arg" && trim_flag=true
+is_true "$skip_fastqc_arg" && skip_fastqc_flag=true
+is_true "$no_normalize_arg" && no_normalize_flag=true
+
+start_cwd=$(pwd)
+samples_path=$(resolve_path "$samples_arg" "$start_cwd")
+[ -s "$samples_path" ] || fail "--samples not found or empty: $samples_path"
+samples_dir=$(CDPATH= cd "$(dirname "$samples_path")" && pwd)
+
+outdir=$(resolve_path "$outdir_arg" "$start_cwd")
+[ "$outdir" = "/" ] && fail "--outdir cannot be /"
+[ "$outdir" = "$start_cwd" ] && fail "--outdir cannot be the current working directory"
+
+busco_enabled=false
+busco_lineage_path=""
+if [ -n "$busco_lineage_arg" ]; then
+    busco_lineage_path=$(resolve_path "$busco_lineage_arg" "$start_cwd")
+    [ -e "$busco_lineage_path" ] || fail "--busco-lineage must be a local BUSCO lineage path in r1: $busco_lineage_path"
+    busco_enabled=true
+fi
+
+if [ -e "$outdir" ]; then
+    if is_true "$force_arg"; then
+        [ -d "$outdir" ] || fail "--outdir exists and is not a directory: $outdir"
+        rm -rf "$outdir/00_inputs" "$outdir/01_logs" "$outdir/02_intermediate" "$outdir/03_results" "$outdir/04_reports" "$outdir/run.manifest.json"
+    else
+        fail "--outdir already exists: $outdir (use --force to replace rnaseq-denovo-assembly-flow outputs)"
+    fi
+fi
+
+inputs_dir="$outdir/00_inputs"
+logs_dir="$outdir/01_logs"
+logs_steps_dir="$logs_dir/steps"
+intermediate_dir="$outdir/02_intermediate"
+trimmed_dir="$intermediate_dir/trimmed"
+assembler_work_dir="$intermediate_dir/assembler"
+results_dir="$outdir/03_results"
+transcripts_dir="$results_dir/transcripts"
+assembly_qc_dir="$results_dir/assembly_qc"
+fastqc_dir="$results_dir/fastqc"
+fastp_dir="$results_dir/fastp"
+reports_dir="$outdir/04_reports"
+
+mkdir -p \
+    "$inputs_dir" \
+    "$logs_steps_dir" \
+    "$trimmed_dir" \
+    "$assembler_work_dir" \
+    "$transcripts_dir" \
+    "$assembly_qc_dir" \
+    "$fastqc_dir" \
+    "$fastp_dir" \
+    "$reports_dir"
+
+flow_log="$logs_dir/flow.log"
+commands_file="$reports_dir/commands.sh"
+versions_file="$reports_dir/versions.tsv"
+methods_file="$reports_dir/methods.txt"
+flow_summary_file="$reports_dir/flow_summary.tsv"
+assembly_summary_file="$reports_dir/assembly_summary.tsv"
+manifest_file="$outdir/run.manifest.json"
+local_samples="$inputs_dir/samples.tsv"
+normalized_samples="$inputs_dir/samples.normalized.tsv"
+input_files="$inputs_dir/input_files.tsv"
+assembly_inputs="$intermediate_dir/assembly_inputs.tsv"
+read_support_file="$assembly_qc_dir/read_support.tsv"
+seqkit_stats_file="$assembly_qc_dir/seqkit_stats.tsv"
+assembly_stats_file="$assembly_qc_dir/assembly_stats.tsv"
+busco_summary_file="$assembly_qc_dir/busco_summary.tsv"
+assembled_raw="$transcripts_dir/assembled_transcripts.fa"
+assembled_filtered="$transcripts_dir/assembled_transcripts.filtered.fa"
+
+: > "$flow_log"
+{
+    printf '#!/bin/sh\n'
+    printf 'set -eu\n\n'
+    printf '# Generated by %s %s at %s\n' "$FLOW_NAME" "$FLOW_VERSION" "$started_at"
+    printf '# Re-run from a shell with the same input paths and TAFFISH dependency commands in PATH.\n\n'
+} > "$commands_file"
+chmod +x "$commands_file"
+
+{
+    printf 'tool\tversion\tsource\n'
+    printf 'rnaseq-denovo-assembly-flow\t%s\ttaffish flow\n' "$FLOW_VERSION"
+    printf 'taf-trinity\t2.15.2-r2\ttaffish dependency\n'
+    printf 'taf-spades\t4.2.0-r1\ttaffish dependency\n'
+    printf 'taf-fastqc\t0.12.1-r1\ttaffish dependency\n'
+    printf 'taf-fastp\t1.3.3-r3\ttaffish dependency\n'
+    printf 'taf-seqkit\t2.13.0-r2\ttaffish dependency\n'
+    printf 'taf-busco\t6.0.0-r2\ttaffish dependency\n'
+    printf 'taf-multiqc\t1.35-r2\ttaffish dependency\n'
+} > "$versions_file"
+
+log "begin $FLOW_NAME $FLOW_VERSION"
+
+cp "$samples_path" "$local_samples"
+
+log "START 01_validate_inputs"
+if {
+    awk -F '\t' -v OFS='\t' -v base="$samples_dir" -v out="$normalized_samples" -v inputs="$input_files" '
+        function trim(x) {
+            gsub(/^[ \t\r]+/, "", x)
+            gsub(/[ \t\r]+$/, "", x)
+            return x
+        }
+        function abs_path(p) {
+            p = trim(p)
+            if (p == "") return ""
+            if (p ~ /^\//) return p
+            return base "/" p
+        }
+        function die(msg) {
+            print "ERROR: samples.tsv: " msg > "/dev/stderr"
+            exit 2
+        }
+        BEGIN {
+            print "sample_id", "read1", "read2", "layout", "condition" > out
+            print "sample_id", "role", "path" > inputs
+        }
+        NR == 1 {
+            for (i = 1; i <= NF; i++) col[$i] = i
+            if (!("sample_id" in col)) die("missing sample_id column")
+            if (!("read1" in col)) die("missing read1 column")
+            has_read2 = ("read2" in col)
+            has_condition = ("condition" in col)
+            has_layout = ("library_layout" in col)
+            next
+        }
+        /^[ \t\r]*$/ { next }
+        {
+            sid = trim($(col["sample_id"]))
+            if (sid == "") die("empty sample_id on line " NR)
+            if (sid !~ /^[A-Za-z0-9_.-]+$/) die("unsafe sample_id on line " NR ": " sid)
+            if (seen[sid]++) die("duplicate sample_id: " sid)
+            r1 = abs_path($(col["read1"]))
+            r2 = ""
+            if (has_read2) r2 = abs_path($(col["read2"]))
+            layout = ""
+            if (has_layout) layout = trim($(col["library_layout"]))
+            if (layout == "") layout = (r2 == "" ? "single-end" : "paired-end")
+            if (layout != "single-end" && layout != "paired-end") die("library_layout must be single-end or paired-end for " sid)
+            if (layout == "paired-end" && r2 == "") die("paired-end sample missing read2: " sid)
+            if (layout == "single-end" && r2 != "") die("single-end sample has read2: " sid)
+            if (r2 == "") r2 = "."
+            condition = "."
+            if (has_condition) condition = trim($(col["condition"]))
+            if (condition == "") condition = "."
+            print sid, r1, r2, layout, condition > out
+            print sid, "read1", r1 > inputs
+            if (r2 != ".") print sid, "read2", r2 > inputs
+            layout_seen[layout] = 1
+            count++
+        }
+        END {
+            if (count == 0) die("contains no samples")
+            layout_count = 0
+            for (x in layout_seen) {
+                layout_count++
+                layout_value = x
+            }
+            if (layout_count != 1) die("mixed single-end and paired-end samples are not supported in r1")
+            print count + 0 > "/dev/stdout"
+            print layout_value > "/dev/stderr"
+        }
+    ' "$samples_path" > "$intermediate_dir/sample_count.txt" 2> "$intermediate_dir/layout_type.txt"
+
+    sample_count=$(cat "$intermediate_dir/sample_count.txt")
+    layout_type=$(cat "$intermediate_dir/layout_type.txt")
+    line_no=0
+    while IFS="$(printf '\t')" read -r sid role path_value || [ -n "$sid" ]; do
+        line_no=$((line_no + 1))
+        [ "$line_no" -eq 1 ] && continue
+        [ -s "$path_value" ] || fail "$role for $sid not found or empty: $path_value"
+    done < "$input_files"
+
+    printf 'samples\t%s\n' "$sample_count"
+    printf 'layout\t%s\n' "$layout_type"
+    printf 'assembler\t%s\n' "$assembler"
+    printf 'trim\t%s\n' "$trim_flag"
+    printf 'skip_fastqc\t%s\n' "$skip_fastqc_flag"
+    printf 'threads\t%s\n' "$threads"
+    printf 'max_memory\t%s\n' "$max_memory"
+    printf 'min_contig_len\t%s\n' "$min_contig_len"
+    printf 'ss_lib_type\t%s\n' "$ss_lib_type"
+    printf 'busco_enabled\t%s\n' "$busco_enabled"
+} > "$logs_steps_dir/01_validate_inputs.log" 2>&1; then
+    sample_count=$(cat "$intermediate_dir/sample_count.txt")
+    layout_type=$(cat "$intermediate_dir/layout_type.txt")
+    log "DONE  01_validate_inputs"
+else
+    log "FAIL  01_validate_inputs; see $logs_steps_dir/01_validate_inputs.log"
+    exit 1
+fi
+
+if [ "$skip_fastqc_flag" = false ]; then
+    printf '# raw FASTQ FastQC logs are written per sample as 02_fastqc.<sample>.log\n' > "$logs_steps_dir/02_fastqc.log"
+    line_no=0
+    while IFS="$(printf '\t')" read -r sid read1 read2 layout condition || [ -n "$sid" ]; do
+        line_no=$((line_no + 1))
+        [ "$line_no" -eq 1 ] && continue
+        sample_fastqc_dir="$fastqc_dir/$sid"
+        mkdir -p "$sample_fastqc_dir"
+        cmd="taf-fastqc-v0.12.1-r1 fastqc --threads $(sq "$threads") --outdir $(sq "$sample_fastqc_dir") --quiet $(sq "$read1")"
+        if [ "$layout" = "paired-end" ]; then
+            cmd="$cmd $(sq "$read2")"
+        fi
+        step_name="02_fastqc.$sid"
+        step_log="$logs_steps_dir/$step_name.log"
+        record_command "$step_name" "$cmd"
+        log "START $step_name"
+        if {
+            printf '# step: %s\n' "$step_name"
+            printf '# command: %s\n' "$cmd"
+            if [ "$layout" = "paired-end" ]; then
+                [[taf: taf-fastqc-v0.12.1-r1 fastqc --threads '"$threads"' --outdir '"$sample_fastqc_dir"' --quiet '"$read1"' '"$read2"' ]] </dev/null
+            else
+                [[taf: taf-fastqc-v0.12.1-r1 fastqc --threads '"$threads"' --outdir '"$sample_fastqc_dir"' --quiet '"$read1"' ]] </dev/null
+            fi
+        } > "$step_log" 2>&1; then
+            log "DONE  $step_name"
+        else
+            status=$?
+            log "FAIL  $step_name; see $step_log"
+            exit "$status"
+        fi
+    done < "$normalized_samples"
+else
+    printf 'FastQC skipped because --skip-fastqc was set.\n' > "$logs_steps_dir/02_fastqc.log"
+    log "skipping FastQC because --skip-fastqc was set"
+fi
+
+printf 'sample_id\tread1\tread2\tlayout\ttrimmed\n' > "$assembly_inputs"
+
+log "START 03_fastp"
+if {
+    line_no=0
+    while IFS="$(printf '\t')" read -r sid read1 read2 layout condition || [ -n "$sid" ]; do
+        line_no=$((line_no + 1))
+        [ "$line_no" -eq 1 ] && continue
+        if [ "$trim_flag" = true ]; then
+            fastp_html="$fastp_dir/$sid.fastp.html"
+            fastp_json="$fastp_dir/$sid.fastp.json"
+            if [ "$layout" = "paired-end" ]; then
+                clean_r1="$trimmed_dir/$sid.R1.fastq.gz"
+                clean_r2="$trimmed_dir/$sid.R2.fastq.gz"
+                cmd="taf-fastp-v1.3.3-r3 fastp -i $(sq "$read1") -I $(sq "$read2") -o $(sq "$clean_r1") -O $(sq "$clean_r2") -h $(sq "$fastp_html") -j $(sq "$fastp_json") -w $(sq "$threads")"
+                record_command "03_fastp $sid" "$cmd"
+                printf '\n$ %s\n' "$cmd"
+                [[taf: taf-fastp-v1.3.3-r3 fastp -i '"$read1"' -I '"$read2"' -o '"$clean_r1"' -O '"$clean_r2"' -h '"$fastp_html"' -j '"$fastp_json"' -w '"$threads"' ]] </dev/null
+                printf '%s\t%s\t%s\t%s\ttrue\n' "$sid" "$clean_r1" "$clean_r2" "$layout" >> "$assembly_inputs"
+            else
+                clean_r1="$trimmed_dir/$sid.fastq.gz"
+                cmd="taf-fastp-v1.3.3-r3 fastp -i $(sq "$read1") -o $(sq "$clean_r1") -h $(sq "$fastp_html") -j $(sq "$fastp_json") -w $(sq "$threads")"
+                record_command "03_fastp $sid" "$cmd"
+                printf '\n$ %s\n' "$cmd"
+                [[taf: taf-fastp-v1.3.3-r3 fastp -i '"$read1"' -o '"$clean_r1"' -h '"$fastp_html"' -j '"$fastp_json"' -w '"$threads"' ]] </dev/null
+                printf '%s\t%s\t.\t%s\ttrue\n' "$sid" "$clean_r1" "$layout" >> "$assembly_inputs"
+            fi
+        else
+            printf 'trim skipped for %s\n' "$sid"
+            printf '%s\t%s\t%s\t%s\tfalse\n' "$sid" "$read1" "$read2" "$layout" >> "$assembly_inputs"
+        fi
+    done < "$normalized_samples"
+} >> "$logs_steps_dir/03_fastp.log" 2>&1; then
+    log "DONE  03_fastp"
+else
+    log "FAIL  03_fastp; see $logs_steps_dir/03_fastp.log"
+    exit 1
+fi
+
+log "START 04_prepare_assembly_inputs"
+if {
+    printf '# step: 04_prepare_assembly_inputs\n'
+    printf '# count FASTQ records and build assembler read lists\n'
+    printf 'sample_id\tlayout\ttrimmed\tread1\tread2\tread1_reads\tread2_reads\ttotal_read_records\n' > "$read_support_file"
+    left_reads=""
+    right_reads=""
+    single_reads=""
+    total_read_records=0
+    line_no=0
+    while IFS="$(printf '\t')" read -r sid read1 read2 layout trimmed || [ -n "$sid" ]; do
+        line_no=$((line_no + 1))
+        [ "$line_no" -eq 1 ] && continue
+        r1_count=$(fastq_read_count "$read1") || fail "failed to count FASTQ records for $sid read1: $read1"
+        r2_count=0
+        if [ "$layout" = "paired-end" ]; then
+            r2_count=$(fastq_read_count "$read2") || fail "failed to count FASTQ records for $sid read2: $read2"
+            [ "$r1_count" = "$r2_count" ] || fail "paired FASTQ record counts differ for $sid: $r1_count vs $r2_count"
+            left_reads=$(append_comma "$left_reads" "$read1")
+            right_reads=$(append_comma "$right_reads" "$read2")
+            total_read_records=$((total_read_records + r1_count + r2_count))
+        else
+            single_reads=$(append_comma "$single_reads" "$read1")
+            total_read_records=$((total_read_records + r1_count))
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$sid" "$layout" "$trimmed" "$read1" "$read2" "$r1_count" "$r2_count" "$((r1_count + r2_count))" >> "$read_support_file"
+    done < "$assembly_inputs"
+    printf '%s\n' "$left_reads" > "$intermediate_dir/left_reads.list"
+    printf '%s\n' "$right_reads" > "$intermediate_dir/right_reads.list"
+    printf '%s\n' "$single_reads" > "$intermediate_dir/single_reads.list"
+    printf '%s\n' "$total_read_records" > "$intermediate_dir/total_read_records.txt"
+} > "$logs_steps_dir/04_prepare_assembly_inputs.log" 2>&1; then
+    left_reads=$(cat "$intermediate_dir/left_reads.list")
+    right_reads=$(cat "$intermediate_dir/right_reads.list")
+    single_reads=$(cat "$intermediate_dir/single_reads.list")
+    total_read_records=$(cat "$intermediate_dir/total_read_records.txt")
+    log "DONE  04_prepare_assembly_inputs"
+else
+    log "FAIL  04_prepare_assembly_inputs; see $logs_steps_dir/04_prepare_assembly_inputs.log"
+    exit 1
+fi
+
+log "START 05_assembly"
+step_log="$logs_steps_dir/05_assembly.log"
+if [ "$assembler" = "trinity" ]; then
+    trinity_output_dir="$assembler_work_dir/trinity_out"
+    trinity_script="$intermediate_dir/run_trinity.sh"
+    {
+        printf '#!/bin/sh\n'
+        printf 'set -eu\n'
+        printf 'Trinity --seqType fq --max_memory %s --CPU %s --output %s --min_contig_length %s --no_salmon --no_version_check' "$(sq "$max_memory")" "$(sq "$threads")" "$(sq "$trinity_output_dir")" "$(sq "$min_contig_len")"
+        if [ "$layout_type" = "paired-end" ]; then
+            printf ' --left %s --right %s' "$(sq "$left_reads")" "$(sq "$right_reads")"
+        else
+            printf ' --single %s' "$(sq "$single_reads")"
+        fi
+        if [ "$ss_lib_type" != "none" ]; then
+            printf ' --SS_lib_type %s' "$(sq "$ss_lib_type")"
+        fi
+        if [ "$no_normalize_flag" = true ]; then
+            printf ' --no_normalize_reads'
+        fi
+        printf '\n'
+    } > "$trinity_script"
+    chmod +x "$trinity_script"
+    cmd="taf-trinity-v2.15.2-r2 sh $(sq "$trinity_script")"
+    record_command "05_assembly trinity" "$cmd"
+    if {
+        printf '# step: 05_assembly\n'
+        printf '# command: %s\n' "$cmd"
+        [[taf: taf-trinity-v2.15.2-r2 sh '"$trinity_script"' ]] </dev/null
+    } > "$step_log" 2>&1; then
+        trinity_fasta="$trinity_output_dir.Trinity.fasta"
+        [ -s "$trinity_fasta" ] || fail "Trinity output FASTA is missing or empty: $trinity_fasta"
+        cp "$trinity_fasta" "$assembled_raw"
+        log "DONE  05_assembly"
+    else
+        status=$?
+        log "FAIL  05_assembly; see $step_log"
+        exit "$status"
+    fi
+else
+    rnaspades_outdir="$assembler_work_dir/rnaspades_out"
+    rnaspades_script="$intermediate_dir/run_rnaspades.sh"
+    rnaspades_memory_gb=$(memory_to_gb "$max_memory")
+    is_positive_integer "$rnaspades_memory_gb" || fail "--max-memory must convert to a positive GB integer for rnaspades: $max_memory"
+    {
+        printf '#!/bin/sh\n'
+        printf 'set -eu\n'
+        printf 'rnaspades.py -t %s -m %s -o %s' "$(sq "$threads")" "$(sq "$rnaspades_memory_gb")" "$(sq "$rnaspades_outdir")"
+        if [ "$layout_type" = "paired-end" ]; then
+            printf ' -1 %s -2 %s' "$(sq "$left_reads")" "$(sq "$right_reads")"
+        else
+            printf ' -s %s' "$(sq "$single_reads")"
+        fi
+        printf '\n'
+    } > "$rnaspades_script"
+    chmod +x "$rnaspades_script"
+    cmd="taf-spades-v4.2.0-r1 sh $(sq "$rnaspades_script")"
+    record_command "05_assembly rnaspades" "$cmd"
+    if {
+        printf '# step: 05_assembly\n'
+        printf '# command: %s\n' "$cmd"
+        [[taf: taf-spades-v4.2.0-r1 sh '"$rnaspades_script"' ]] </dev/null
+    } > "$step_log" 2>&1; then
+        rnaspades_fasta=""
+        for candidate in "$rnaspades_outdir/transcripts.fasta" "$rnaspades_outdir/hard_filtered_transcripts.fasta"; do
+            if [ -s "$candidate" ]; then
+                rnaspades_fasta="$candidate"
+                break
+            fi
+        done
+        [ -n "$rnaspades_fasta" ] || fail "rnaSPAdes transcript FASTA is missing under: $rnaspades_outdir"
+        cp "$rnaspades_fasta" "$assembled_raw"
+        log "DONE  05_assembly"
+    else
+        status=$?
+        log "FAIL  05_assembly; see $step_log"
+        exit "$status"
+    fi
+fi
+[ -s "$assembled_raw" ] || fail "assembled transcript FASTA is missing or empty: $assembled_raw"
+
+log "START 06_assembly_stats"
+if {
+    cmd="taf-seqkit-v2.13.0-r2 seqkit seq -m $(sq "$min_contig_len") $(sq "$assembled_raw") > $(sq "$assembled_filtered")"
+    record_command "06_filter_transcripts" "$cmd"
+    printf '\n$ %s\n' "$cmd"
+    [[taf: taf-seqkit-v2.13.0-r2 seqkit seq -m '"$min_contig_len"' '"$assembled_raw"' ]] </dev/null > "$assembled_filtered"
+    [ -s "$assembled_filtered" ] || fail "filtered transcript FASTA is missing or empty: $assembled_filtered"
+
+    cmd="taf-seqkit-v2.13.0-r2 seqkit stats -a -T $(sq "$assembled_raw") $(sq "$assembled_filtered") > $(sq "$seqkit_stats_file")"
+    record_command "06_seqkit_stats" "$cmd"
+    printf '\n$ %s\n' "$cmd"
+    [[taf: taf-seqkit-v2.13.0-r2 seqkit stats -a -T '"$assembled_raw"' '"$assembled_filtered"' ]] </dev/null > "$seqkit_stats_file"
+    [ -s "$seqkit_stats_file" ] || fail "seqkit stats are missing: $seqkit_stats_file"
+
+    printf 'set\tmetric\tvalue\n' > "$assembly_stats_file"
+    printf 'run\tmin_contig_len\t%s\n' "$min_contig_len" >> "$assembly_stats_file"
+    write_fasta_metrics raw "$assembled_raw" "$assembly_stats_file" "$intermediate_dir/raw.lengths"
+    write_fasta_metrics filtered "$assembled_filtered" "$assembly_stats_file" "$intermediate_dir/filtered.lengths"
+} > "$logs_steps_dir/06_assembly_stats.log" 2>&1; then
+    raw_transcripts=$(awk -F '\t' '$1 == "raw" && $2 == "transcript_count" { print $3 }' "$assembly_stats_file")
+    filtered_transcripts=$(awk -F '\t' '$1 == "filtered" && $2 == "transcript_count" { print $3 }' "$assembly_stats_file")
+    filtered_n50=$(awk -F '\t' '$1 == "filtered" && $2 == "n50" { print $3 }' "$assembly_stats_file")
+    log "DONE  06_assembly_stats"
+else
+    log "FAIL  06_assembly_stats; see $logs_steps_dir/06_assembly_stats.log"
+    exit 1
+fi
+
+log "START 07_busco"
+if [ "$busco_enabled" = true ]; then
+    busco_out_parent="$assembly_qc_dir/busco"
+    busco_out_name="busco_transcriptome"
+    busco_download_path=$(dirname "$busco_lineage_path")
+    mkdir -p "$busco_out_parent"
+    step_log="$logs_steps_dir/07_busco.log"
+    cmd="taf-busco-v6.0.0-r2 busco -i $(sq "$assembled_filtered") -m transcriptome -l $(sq "$busco_lineage_path") -o $(sq "$busco_out_name") --out_path $(sq "$busco_out_parent") -c $(sq "$threads") --offline --download_path $(sq "$busco_download_path") --force"
+    record_command "07_busco" "$cmd"
+    if {
+        printf '# step: 07_busco\n'
+        printf '# command: %s\n' "$cmd"
+        [[taf: taf-busco-v6.0.0-r2 busco -i '"$assembled_filtered"' -m transcriptome -l '"$busco_lineage_path"' -o '"$busco_out_name"' --out_path '"$busco_out_parent"' -c '"$threads"' --offline --download_path '"$busco_download_path"' --force ]] </dev/null
+    } > "$step_log" 2>&1; then
+        busco_short_summary=$(find "$busco_out_parent" -name 'short_summary*.txt' -print | sort | awk 'NR == 1 { print; exit }')
+        {
+            printf 'metric\tvalue\n'
+            printf 'status\tcompleted\n'
+            printf 'lineage\t%s\n' "$busco_lineage_path"
+            printf 'summary_file\t%s\n' "$busco_short_summary"
+        } > "$busco_summary_file"
+        log "DONE  07_busco"
+    else
+        status=$?
+        log "FAIL  07_busco; see $step_log"
+        exit "$status"
+    fi
+else
+    {
+        printf 'metric\tvalue\n'
+        printf 'status\tskipped\n'
+        printf 'reason\t--busco-lineage was not provided\n'
+    } > "$busco_summary_file"
+    printf 'BUSCO skipped because --busco-lineage was not provided.\n' > "$logs_steps_dir/07_busco.log"
+    log "skipping BUSCO because --busco-lineage was not provided"
+fi
+
+log "START 08_multiqc"
+step_log="$logs_steps_dir/08_multiqc.log"
+cmd="taf-multiqc-v1.35-r2 multiqc $(sq "$outdir") --outdir $(sq "$reports_dir") --filename multiqc_report.html --data-format json --force --quiet"
+record_command "08_multiqc" "$cmd"
+if {
+    printf '# step: 08_multiqc\n'
+    printf '# command: %s\n' "$cmd"
+    [[taf: taf-multiqc-v1.35-r2 multiqc '"$outdir"' --outdir '"$reports_dir"' --filename multiqc_report.html --data-format json --force --quiet ]] </dev/null
+} > "$step_log" 2>&1; then
+    [ -s "$reports_dir/multiqc_report.html" ] || fail "MultiQC report missing: $reports_dir/multiqc_report.html"
+    log "DONE  08_multiqc"
+else
+    status=$?
+    log "FAIL  08_multiqc; see $step_log"
+    exit "$status"
+fi
+
+busco_status=$(awk -F '\t' '$1 == "status" { print $2 }' "$busco_summary_file")
+
+{
+    printf 'metric\tvalue\n'
+    printf 'flow\t%s\n' "$FLOW_NAME"
+    printf 'version\t%s\n' "$FLOW_VERSION"
+    printf 'sample_count\t%s\n' "$sample_count"
+    printf 'layout\t%s\n' "$layout_type"
+    printf 'assembler\t%s\n' "$assembler"
+    printf 'threads\t%s\n' "$threads"
+    printf 'max_memory\t%s\n' "$max_memory"
+    printf 'trim\t%s\n' "$trim_flag"
+    printf 'skip_fastqc\t%s\n' "$skip_fastqc_flag"
+    printf 'no_normalize\t%s\n' "$no_normalize_flag"
+    printf 'ss_lib_type\t%s\n' "$ss_lib_type"
+    printf 'min_contig_len\t%s\n' "$min_contig_len"
+    printf 'total_read_records\t%s\n' "$total_read_records"
+    printf 'raw_transcripts\t%s\n' "$raw_transcripts"
+    printf 'filtered_transcripts\t%s\n' "$filtered_transcripts"
+    printf 'filtered_n50\t%s\n' "$filtered_n50"
+    printf 'busco_status\t%s\n' "$busco_status"
+} > "$flow_summary_file"
+
+{
+    printf 'metric\tvalue\n'
+    printf 'assembled_transcripts\t%s\n' "$assembled_raw"
+    printf 'filtered_transcripts\t%s\n' "$assembled_filtered"
+    printf 'seqkit_stats\t%s\n' "$seqkit_stats_file"
+    printf 'assembly_stats\t%s\n' "$assembly_stats_file"
+    printf 'busco_summary\t%s\n' "$busco_summary_file"
+    printf 'multiqc_report\t%s\n' "$reports_dir/multiqc_report.html"
+} > "$assembly_summary_file"
+
+{
+    printf 'rnaseq-denovo-assembly-flow %s assembled RNA-seq FASTQ samples without using a reference genome or gene annotation. ' "$FLOW_VERSION"
+    printf 'The run used %s as the assembler, with %s thread(s), max_memory=%s, and min_contig_len=%s. ' "$assembler" "$threads" "$max_memory" "$min_contig_len"
+    if [ "$trim_flag" = true ]; then
+        printf 'Reads were preprocessed with fastp before assembly. '
+    else
+        printf 'Reads were assembled without fastp preprocessing. '
+    fi
+    if [ "$busco_status" = "completed" ]; then
+        printf 'BUSCO transcriptome completeness was evaluated with the user-supplied local lineage dataset. '
+    else
+        printf 'BUSCO was skipped because no local lineage dataset was provided. '
+    fi
+    printf 'The output directory contains raw and filtered assembled transcript FASTA files, assembly statistics, read-support summaries, MultiQC report files, logs, command provenance, tool versions, and a machine-readable manifest. '
+    printf 'Denovo transcript IDs should be interpreted as assembled transcript features, not known reference gene identifiers.\n'
+} > "$methods_file"
+
+finished_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+{
+    printf '{\n'
+    printf '  "flow": "rnaseq-denovo-assembly-flow",\n'
+    printf '  "version": %s,\n' "$(json_string "$FLOW_VERSION")"
+    printf '  "started_at": %s,\n' "$(json_string "$started_at")"
+    printf '  "finished_at": %s,\n' "$(json_string "$finished_at")"
+    printf '  "inputs": {\n'
+    printf '    "samples": %s\n' "$(json_string "$samples_path")"
+    printf '  },\n'
+    printf '  "parameters": {\n'
+    printf '    "assembler": %s,\n' "$(json_string "$assembler")"
+    printf '    "threads": %s,\n' "$threads"
+    printf '    "max_memory": %s,\n' "$(json_string "$max_memory")"
+    printf '    "min_contig_len": %s,\n' "$min_contig_len"
+    printf '    "trim": %s,\n' "$trim_flag"
+    printf '    "skip_fastqc": %s,\n' "$skip_fastqc_flag"
+    printf '    "no_normalize": %s,\n' "$no_normalize_flag"
+    printf '    "ss_lib_type": %s,\n' "$(json_string "$ss_lib_type")"
+    printf '    "busco_enabled": %s\n' "$busco_enabled"
+    printf '  },\n'
+    printf '  "dependencies": {\n'
+    printf '    "taf-trinity": "2.15.2-r2",\n'
+    printf '    "taf-spades": "4.2.0-r1",\n'
+    printf '    "taf-fastqc": "0.12.1-r1",\n'
+    printf '    "taf-fastp": "1.3.3-r3",\n'
+    printf '    "taf-seqkit": "2.13.0-r2",\n'
+    printf '    "taf-busco": "6.0.0-r2",\n'
+    printf '    "taf-multiqc": "1.35-r2"\n'
+    printf '  },\n'
+    printf '  "counts": {\n'
+    printf '    "sample_count": %s,\n' "$sample_count"
+    printf '    "total_read_records": %s,\n' "$total_read_records"
+    printf '    "raw_transcripts": %s,\n' "$raw_transcripts"
+    printf '    "filtered_transcripts": %s,\n' "$filtered_transcripts"
+    printf '    "filtered_n50": %s\n' "$filtered_n50"
+    printf '  },\n'
+    printf '  "outputs": {\n'
+    printf '    "assembled_transcripts": %s,\n' "$(json_string "$assembled_raw")"
+    printf '    "filtered_transcripts": %s,\n' "$(json_string "$assembled_filtered")"
+    printf '    "assembly_stats": %s,\n' "$(json_string "$assembly_stats_file")"
+    printf '    "read_support": %s,\n' "$(json_string "$read_support_file")"
+    printf '    "busco_summary": %s,\n' "$(json_string "$busco_summary_file")"
+    printf '    "multiqc_report": %s,\n' "$(json_string "$reports_dir/multiqc_report.html")"
+    printf '    "flow_summary": %s\n' "$(json_string "$flow_summary_file")"
+    printf '  }\n'
+    printf '}\n'
+} > "$manifest_file"
+
+log "completed. Filtered transcripts: $assembled_filtered"
+log "reports: $reports_dir"
