@@ -12,13 +12,23 @@ ARGS
 <(--ss-lib-type)ss-lib-type>
   none
 <(--busco-lineage)busco-lineage>
+<(@:)fastqc-pe-step>
+<(@:)fastqc-se-step>
+<(@:)fastp-pe-step>
+<(@:)fastp-se-step>
+<(@:)trinity-assembly-step>
+<(@:)rnaspades-assembly-step>
+<(@:)seqkit-filter-step>
+<(@:)seqkit-stats-step>
+<(@:)busco-step>
+<(@:)multiqc-step>
 
 RUN
 <taffish>
 set -eu
 
 FLOW_NAME="rnaseq-denovo-assembly-flow"
-FLOW_VERSION="0.1.0-r1"
+FLOW_VERSION="0.2.0-r1"
 
 samples_arg="::!(--samples)samples::"
 outdir_arg="::!(--outdir/-o)outdir::"
@@ -420,9 +430,11 @@ if [ "$skip_fastqc_flag" = false ]; then
         [ "$line_no" -eq 1 ] && continue
         sample_fastqc_dir="$fastqc_dir/$sid"
         mkdir -p "$sample_fastqc_dir"
-        cmd="taf-fastqc-v0.12.1-r1 fastqc --threads $(sq "$threads") --outdir $(sq "$sample_fastqc_dir") --quiet $(sq "$read1")"
+        cmd="taf-fastqc-v0.12.1-r1 fastqc --threads $(sq "$threads") --outdir $(sq "$sample_fastqc_dir") --quiet"
         if [ "$layout" = "paired-end" ]; then
-            cmd="$cmd $(sq "$read2")"
+            cmd="$cmd ::(@:)fastqc-pe-step:: $(sq "$read1") $(sq "$read2")"
+        else
+            cmd="$cmd ::(@:)fastqc-se-step:: $(sq "$read1")"
         fi
         step_name="02_fastqc.$sid"
         step_log="$logs_steps_dir/$step_name.log"
@@ -432,9 +444,9 @@ if [ "$skip_fastqc_flag" = false ]; then
             printf '# step: %s\n' "$step_name"
             printf '# command: %s\n' "$cmd"
             if [ "$layout" = "paired-end" ]; then
-                [[taf: taf-fastqc-v0.12.1-r1 fastqc --threads '"$threads"' --outdir '"$sample_fastqc_dir"' --quiet '"$read1"' '"$read2"' ]] </dev/null
+                [[taf: taf-fastqc-v0.12.1-r1 fastqc --threads '"$threads"' --outdir '"$sample_fastqc_dir"' --quiet ::(@:)fastqc-pe-step:: '"$read1"' '"$read2"' ]] </dev/null
             else
-                [[taf: taf-fastqc-v0.12.1-r1 fastqc --threads '"$threads"' --outdir '"$sample_fastqc_dir"' --quiet '"$read1"' ]] </dev/null
+                [[taf: taf-fastqc-v0.12.1-r1 fastqc --threads '"$threads"' --outdir '"$sample_fastqc_dir"' --quiet ::(@:)fastqc-se-step:: '"$read1"' ]] </dev/null
             fi
         } > "$step_log" 2>&1; then
             log "DONE  $step_name"
@@ -463,17 +475,17 @@ if {
             if [ "$layout" = "paired-end" ]; then
                 clean_r1="$trimmed_dir/$sid.R1.fastq.gz"
                 clean_r2="$trimmed_dir/$sid.R2.fastq.gz"
-                cmd="taf-fastp-v1.3.3-r3 fastp -i $(sq "$read1") -I $(sq "$read2") -o $(sq "$clean_r1") -O $(sq "$clean_r2") -h $(sq "$fastp_html") -j $(sq "$fastp_json") -w $(sq "$threads")"
+                cmd="taf-fastp-v1.3.3-r3 fastp -i $(sq "$read1") -I $(sq "$read2") -o $(sq "$clean_r1") -O $(sq "$clean_r2") -h $(sq "$fastp_html") -j $(sq "$fastp_json") -w $(sq "$threads") ::(@:)fastp-pe-step::"
                 record_command "03_fastp $sid" "$cmd"
                 printf '\n$ %s\n' "$cmd"
-                [[taf: taf-fastp-v1.3.3-r3 fastp -i '"$read1"' -I '"$read2"' -o '"$clean_r1"' -O '"$clean_r2"' -h '"$fastp_html"' -j '"$fastp_json"' -w '"$threads"' ]] </dev/null
+                [[taf: taf-fastp-v1.3.3-r3 fastp -i '"$read1"' -I '"$read2"' -o '"$clean_r1"' -O '"$clean_r2"' -h '"$fastp_html"' -j '"$fastp_json"' -w '"$threads"' ::(@:)fastp-pe-step:: ]] </dev/null
                 printf '%s\t%s\t%s\t%s\ttrue\n' "$sid" "$clean_r1" "$clean_r2" "$layout" >> "$assembly_inputs"
             else
                 clean_r1="$trimmed_dir/$sid.fastq.gz"
-                cmd="taf-fastp-v1.3.3-r3 fastp -i $(sq "$read1") -o $(sq "$clean_r1") -h $(sq "$fastp_html") -j $(sq "$fastp_json") -w $(sq "$threads")"
+                cmd="taf-fastp-v1.3.3-r3 fastp -i $(sq "$read1") -o $(sq "$clean_r1") -h $(sq "$fastp_html") -j $(sq "$fastp_json") -w $(sq "$threads") ::(@:)fastp-se-step::"
                 record_command "03_fastp $sid" "$cmd"
                 printf '\n$ %s\n' "$cmd"
-                [[taf: taf-fastp-v1.3.3-r3 fastp -i '"$read1"' -o '"$clean_r1"' -h '"$fastp_html"' -j '"$fastp_json"' -w '"$threads"' ]] </dev/null
+                [[taf: taf-fastp-v1.3.3-r3 fastp -i '"$read1"' -o '"$clean_r1"' -h '"$fastp_html"' -j '"$fastp_json"' -w '"$threads"' ::(@:)fastp-se-step:: ]] </dev/null
                 printf '%s\t%s\t.\t%s\ttrue\n' "$sid" "$clean_r1" "$layout" >> "$assembly_inputs"
             fi
         else
@@ -538,7 +550,7 @@ if [ "$assembler" = "trinity" ]; then
     {
         printf '#!/bin/sh\n'
         printf 'set -eu\n'
-        printf 'Trinity --seqType fq --max_memory %s --CPU %s --output %s --min_contig_length %s --no_salmon --no_version_check' "$(sq "$max_memory")" "$(sq "$threads")" "$(sq "$trinity_output_dir")" "$(sq "$min_contig_len")"
+        printf 'Trinity --seqType fq --max_memory %s --CPU %s --output %s --min_contig_length %s --no_salmon --no_version_check "$@"' "$(sq "$max_memory")" "$(sq "$threads")" "$(sq "$trinity_output_dir")" "$(sq "$min_contig_len")"
         if [ "$layout_type" = "paired-end" ]; then
             printf ' --left %s --right %s' "$(sq "$left_reads")" "$(sq "$right_reads")"
         else
@@ -553,12 +565,23 @@ if [ "$assembler" = "trinity" ]; then
         printf '\n'
     } > "$trinity_script"
     chmod +x "$trinity_script"
-    cmd="taf-trinity-v2.15.2-r2 sh $(sq "$trinity_script")"
+    cmd="taf-trinity-v2.15.2-r2 Trinity --seqType fq --max_memory $(sq "$max_memory") --CPU $(sq "$threads") --output $(sq "$trinity_output_dir") --min_contig_length $(sq "$min_contig_len") --no_salmon --no_version_check ::(@:)trinity-assembly-step::"
+    if [ "$layout_type" = "paired-end" ]; then
+        cmd="$cmd --left $(sq "$left_reads") --right $(sq "$right_reads")"
+    else
+        cmd="$cmd --single $(sq "$single_reads")"
+    fi
+    if [ "$ss_lib_type" != "none" ]; then
+        cmd="$cmd --SS_lib_type $(sq "$ss_lib_type")"
+    fi
+    if [ "$no_normalize_flag" = true ]; then
+        cmd="$cmd --no_normalize_reads"
+    fi
     record_command "05_assembly trinity" "$cmd"
     if {
         printf '# step: 05_assembly\n'
         printf '# command: %s\n' "$cmd"
-        [[taf: taf-trinity-v2.15.2-r2 sh '"$trinity_script"' ]] </dev/null
+        [[taf: taf-trinity-v2.15.2-r2 sh '"$trinity_script"' ::(@:)trinity-assembly-step:: ]] </dev/null
     } > "$step_log" 2>&1; then
         trinity_fasta="$trinity_output_dir.Trinity.fasta"
         [ -s "$trinity_fasta" ] || fail "Trinity output FASTA is missing or empty: $trinity_fasta"
@@ -577,7 +600,7 @@ else
     {
         printf '#!/bin/sh\n'
         printf 'set -eu\n'
-        printf 'rnaspades.py -t %s -m %s -o %s' "$(sq "$threads")" "$(sq "$rnaspades_memory_gb")" "$(sq "$rnaspades_outdir")"
+        printf 'rnaspades.py "$@" -t %s -m %s -o %s' "$(sq "$threads")" "$(sq "$rnaspades_memory_gb")" "$(sq "$rnaspades_outdir")"
         if [ "$layout_type" = "paired-end" ]; then
             printf ' -1 %s -2 %s' "$(sq "$left_reads")" "$(sq "$right_reads")"
         else
@@ -586,12 +609,17 @@ else
         printf '\n'
     } > "$rnaspades_script"
     chmod +x "$rnaspades_script"
-    cmd="taf-spades-v4.2.0-r1 sh $(sq "$rnaspades_script")"
+    cmd="taf-spades-v4.2.0-r1 rnaspades.py ::(@:)rnaspades-assembly-step:: -t $(sq "$threads") -m $(sq "$rnaspades_memory_gb") -o $(sq "$rnaspades_outdir")"
+    if [ "$layout_type" = "paired-end" ]; then
+        cmd="$cmd -1 $(sq "$left_reads") -2 $(sq "$right_reads")"
+    else
+        cmd="$cmd -s $(sq "$single_reads")"
+    fi
     record_command "05_assembly rnaspades" "$cmd"
     if {
         printf '# step: 05_assembly\n'
         printf '# command: %s\n' "$cmd"
-        [[taf: taf-spades-v4.2.0-r1 sh '"$rnaspades_script"' ]] </dev/null
+        [[taf: taf-spades-v4.2.0-r1 sh '"$rnaspades_script"' ::(@:)rnaspades-assembly-step:: ]] </dev/null
     } > "$step_log" 2>&1; then
         rnaspades_fasta=""
         for candidate in "$rnaspades_outdir/transcripts.fasta" "$rnaspades_outdir/hard_filtered_transcripts.fasta"; do
@@ -613,16 +641,16 @@ fi
 
 log "START 06_assembly_stats"
 if {
-    cmd="taf-seqkit-v2.13.0-r2 seqkit seq -m $(sq "$min_contig_len") $(sq "$assembled_raw") > $(sq "$assembled_filtered")"
+    cmd="taf-seqkit-v2.13.0-r2 seqkit seq -m $(sq "$min_contig_len") ::(@:)seqkit-filter-step:: $(sq "$assembled_raw") > $(sq "$assembled_filtered")"
     record_command "06_filter_transcripts" "$cmd"
     printf '\n$ %s\n' "$cmd"
-    [[taf: taf-seqkit-v2.13.0-r2 seqkit seq -m '"$min_contig_len"' '"$assembled_raw"' ]] </dev/null > "$assembled_filtered"
+    [[taf: taf-seqkit-v2.13.0-r2 seqkit seq -m '"$min_contig_len"' ::(@:)seqkit-filter-step:: '"$assembled_raw"' ]] </dev/null > "$assembled_filtered"
     [ -s "$assembled_filtered" ] || fail "filtered transcript FASTA is missing or empty: $assembled_filtered"
 
-    cmd="taf-seqkit-v2.13.0-r2 seqkit stats -a -T $(sq "$assembled_raw") $(sq "$assembled_filtered") > $(sq "$seqkit_stats_file")"
+    cmd="taf-seqkit-v2.13.0-r2 seqkit stats -a -T ::(@:)seqkit-stats-step:: $(sq "$assembled_raw") $(sq "$assembled_filtered") > $(sq "$seqkit_stats_file")"
     record_command "06_seqkit_stats" "$cmd"
     printf '\n$ %s\n' "$cmd"
-    [[taf: taf-seqkit-v2.13.0-r2 seqkit stats -a -T '"$assembled_raw"' '"$assembled_filtered"' ]] </dev/null > "$seqkit_stats_file"
+    [[taf: taf-seqkit-v2.13.0-r2 seqkit stats -a -T ::(@:)seqkit-stats-step:: '"$assembled_raw"' '"$assembled_filtered"' ]] </dev/null > "$seqkit_stats_file"
     [ -s "$seqkit_stats_file" ] || fail "seqkit stats are missing: $seqkit_stats_file"
 
     printf 'set\tmetric\tvalue\n' > "$assembly_stats_file"
@@ -646,12 +674,12 @@ if [ "$busco_enabled" = true ]; then
     busco_download_path=$(dirname "$busco_lineage_path")
     mkdir -p "$busco_out_parent"
     step_log="$logs_steps_dir/07_busco.log"
-    cmd="taf-busco-v6.0.0-r2 busco -i $(sq "$assembled_filtered") -m transcriptome -l $(sq "$busco_lineage_path") -o $(sq "$busco_out_name") --out_path $(sq "$busco_out_parent") -c $(sq "$threads") --offline --download_path $(sq "$busco_download_path") --force"
+    cmd="taf-busco-v6.0.0-r2 busco ::(@:)busco-step:: -i $(sq "$assembled_filtered") -m transcriptome -l $(sq "$busco_lineage_path") -o $(sq "$busco_out_name") --out_path $(sq "$busco_out_parent") -c $(sq "$threads") --offline --download_path $(sq "$busco_download_path") --force"
     record_command "07_busco" "$cmd"
     if {
         printf '# step: 07_busco\n'
         printf '# command: %s\n' "$cmd"
-        [[taf: taf-busco-v6.0.0-r2 busco -i '"$assembled_filtered"' -m transcriptome -l '"$busco_lineage_path"' -o '"$busco_out_name"' --out_path '"$busco_out_parent"' -c '"$threads"' --offline --download_path '"$busco_download_path"' --force ]] </dev/null
+        [[taf: taf-busco-v6.0.0-r2 busco ::(@:)busco-step:: -i '"$assembled_filtered"' -m transcriptome -l '"$busco_lineage_path"' -o '"$busco_out_name"' --out_path '"$busco_out_parent"' -c '"$threads"' --offline --download_path '"$busco_download_path"' --force ]] </dev/null
     } > "$step_log" 2>&1; then
         busco_short_summary=$(find "$busco_out_parent" -name 'short_summary*.txt' -print | sort | awk 'NR == 1 { print; exit }')
         {
@@ -678,12 +706,12 @@ fi
 
 log "START 08_multiqc"
 step_log="$logs_steps_dir/08_multiqc.log"
-cmd="taf-multiqc-v1.35-r2 multiqc $(sq "$outdir") --outdir $(sq "$reports_dir") --filename multiqc_report.html --data-format json --force --quiet"
+cmd="taf-multiqc-v1.35-r2 multiqc $(sq "$outdir") --outdir $(sq "$reports_dir") --filename multiqc_report.html --data-format json --force --quiet ::(@:)multiqc-step::"
 record_command "08_multiqc" "$cmd"
 if {
     printf '# step: 08_multiqc\n'
     printf '# command: %s\n' "$cmd"
-    [[taf: taf-multiqc-v1.35-r2 multiqc '"$outdir"' --outdir '"$reports_dir"' --filename multiqc_report.html --data-format json --force --quiet ]] </dev/null
+    [[taf: taf-multiqc-v1.35-r2 multiqc '"$outdir"' --outdir '"$reports_dir"' --filename multiqc_report.html --data-format json --force --quiet ::(@:)multiqc-step:: ]] </dev/null
 } > "$step_log" 2>&1; then
     [ -s "$reports_dir/multiqc_report.html" ] || fail "MultiQC report missing: $reports_dir/multiqc_report.html"
     log "DONE  08_multiqc"

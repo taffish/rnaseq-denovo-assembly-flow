@@ -65,7 +65,7 @@ taf check
 echo "[SMOKE] taf build"
 taf build
 
-flow_cmd="$project_dir/target/taf-rnaseq-denovo-assembly-flow-v0.1.0-r1"
+flow_cmd="$project_dir/target/taf-rnaseq-denovo-assembly-flow-v0.2.0-r1"
 if [ ! -x "$flow_cmd" ]; then
     echo "smoke: built flow command is missing or not executable: $flow_cmd" >&2
     exit 1
@@ -87,7 +87,7 @@ echo "[SMOKE] rnaseq-denovo-assembly-flow tiny Trinity fixture"
         --threads 1 \
         --max-memory 1G \
         --min-contig-len 100 \
-        --no-normalize
+        @trinity-assembly-step: --normalize_max_read_cov 50 @:
 )
 cd "$project_dir"
 
@@ -122,6 +122,7 @@ test -s "$out/04_reports/flow_summary.tsv"
 test -s "$out/run.manifest.json"
 
 grep -F 'taf-trinity-v2.15.2-r2' "$out/04_reports/commands.sh" >/dev/null
+grep -F -- '--normalize_max_read_cov 50' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-seqkit-v2.13.0-r2' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-multiqc-v1.35-r2' "$out/04_reports/commands.sh" >/dev/null
 grep -F 'taf-trinity	2.15.2-r2' "$out/04_reports/versions.tsv" >/dev/null

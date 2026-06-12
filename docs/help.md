@@ -1,15 +1,9 @@
-rnaseq-denovo-assembly-flow 0.1.0-r1
+rnaseq-denovo-assembly-flow 0.2.0-r1
 
 Purpose:
   Assemble a de novo RNA-seq transcriptome from FASTQ samples, then write
   transcript FASTA files, assembly statistics, optional offline BUSCO,
   MultiQC reports, logs, commands, versions, methods, and a manifest.
-
-Flow family role:
-  This is a TAFFISH RNA-seq subflow. It is the first step of the de novo
-  route when no genome or gene annotation is available. Its filtered
-  transcript FASTA is intended for downstream de novo expression and
-  annotation flows.
 
 Usage:
   taf-rnaseq-denovo-assembly-flow \
@@ -69,6 +63,49 @@ Common options:
   --force
       Replace this flow's previous outputs under --outdir.
 
+Key outputs:
+  <outdir>/03_results/transcripts/assembled_transcripts.fa
+      Raw assembled transcript FASTA.
+
+  <outdir>/03_results/transcripts/assembled_transcripts.filtered.fa
+      Length-filtered transcript FASTA for downstream de novo flows.
+
+  <outdir>/03_results/assembly_qc/assembly_stats.tsv
+      Assembly-level summary metrics.
+
+  <outdir>/03_results/assembly_qc/busco_summary.tsv
+      Optional offline BUSCO summary when --busco-lineage is supplied.
+
+  <outdir>/04_reports/multiqc_report.html
+      FASTQ/trim/assembly QC report.
+
+  <outdir>/04_reports/
+      assembly_summary.tsv, commands.sh, versions.tsv, methods.txt,
+      flow_summary.tsv, and provenance.
+
+Upstream/downstream:
+  Upstream:
+    raw FASTQ sample table; no reference genome or annotation is required.
+
+  Downstream:
+    rnaseq-denovo-expression-flow and rnaseq-denovo-annotation-flow consume
+    assembled_transcripts.filtered.fa.
+
+Advanced step passthrough:
+  Optional expert slots for native tool parameters. They default to empty
+  and are not needed for normal use.
+
+  @fastqc-pe-step: ... @: FastQC for paired-end FASTQ.
+  @fastqc-se-step: ... @: FastQC for single-end FASTQ.
+  @fastp-pe-step: ... @: fastp paired-end trimming.
+  @fastp-se-step: ... @: fastp single-end trimming.
+  @trinity-assembly-step: ... @: Trinity transcriptome assembly.
+  @rnaspades-assembly-step: ... @: rnaSPAdes transcriptome assembly.
+  @seqkit-filter-step: ... @: seqkit transcript length filtering.
+  @seqkit-stats-step: ... @: seqkit assembly statistics.
+  @busco-step: ... @: offline BUSCO transcriptome QC.
+  @multiqc-step: ... @: MultiQC report generation.
+
 Sample table examples:
   Single-end:
     sample_id<TAB>read1<TAB>condition
@@ -80,46 +117,6 @@ Sample table examples:
     WT_01<TAB>reads/WT_R1.fq.gz<TAB>reads/WT_R2.fq.gz<TAB>WT<TAB>paired-end
     KO_01<TAB>reads/KO_R1.fq.gz<TAB>reads/KO_R2.fq.gz<TAB>KO<TAB>paired-end
 
-Output tree:
-  <outdir>/00_inputs/samples.tsv
-  <outdir>/00_inputs/samples.normalized.tsv
-  <outdir>/00_inputs/input_files.tsv
-  <outdir>/01_logs/flow.log
-  <outdir>/01_logs/steps/
-  <outdir>/02_intermediate/assembly_inputs.tsv
-  <outdir>/02_intermediate/assembler/
-  <outdir>/03_results/transcripts/assembled_transcripts.fa
-  <outdir>/03_results/transcripts/assembled_transcripts.filtered.fa
-  <outdir>/03_results/assembly_qc/assembly_stats.tsv
-  <outdir>/03_results/assembly_qc/seqkit_stats.tsv
-  <outdir>/03_results/assembly_qc/read_support.tsv
-  <outdir>/03_results/assembly_qc/busco_summary.tsv
-  <outdir>/03_results/fastqc/
-  <outdir>/03_results/fastp/
-  <outdir>/04_reports/assembly_summary.tsv
-  <outdir>/04_reports/multiqc_report.html
-  <outdir>/04_reports/commands.sh
-  <outdir>/04_reports/versions.tsv
-  <outdir>/04_reports/methods.txt
-  <outdir>/04_reports/flow_summary.tsv
-  <outdir>/run.manifest.json
-
-Downstream:
-  rnaseq-denovo-expression-flow can use:
-    --transcripts denovo-assembly-out/03_results/transcripts/assembled_transcripts.filtered.fa
-
-  rnaseq-denovo-annotation-flow can use:
-    --transcripts denovo-assembly-out/03_results/transcripts/assembled_transcripts.filtered.fa
-
-Dependencies:
-  taf-trinity 2.15.2-r2
-  taf-spades 4.2.0-r1
-  taf-fastqc 0.12.1-r1
-  taf-fastp 1.3.3-r3
-  taf-seqkit 2.13.0-r2
-  taf-busco 6.0.0-r2
-  taf-multiqc 1.35-r2
-
 Boundaries:
   r1 is Trinity-first and does not run Salmon quantification, predict ORFs,
   assign functional annotations, run differential expression, or perform
@@ -128,7 +125,7 @@ Boundaries:
   Trinity version metadata at runtime. De novo transcript IDs are assembled
   transcript features, not known reference gene IDs.
 
-Detailed manuals:
+Detailed documentation:
   https://github.com/taffish/rnaseq-denovo-assembly-flow
 
 Wrapper options:
