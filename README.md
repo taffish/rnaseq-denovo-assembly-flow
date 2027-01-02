@@ -2,9 +2,13 @@
 
 RNA-seq De Novo Assembly Flow assembles a transcriptome from FASTQ samples without a reference genome and returns a filtered transcript FASTA with assembly statistics.
 
-> If you use TAFFISH in your research, please [cite the TAFFISH paper](https://doi.org/10.1093/bioinformatics/btag825).
+[TAFFISH](https://taffish.com) develops and maintains this workflow.
 
-**TAFFISH Flow** · `rnaseq-denovo-assembly-flow` · `0.2.0-r1` · [TAFFISH Hub](https://taffish.github.io/en/apps/rnaseq-denovo-assembly-flow/0.2.0-r1/)
+> If you find TAFFISH useful in your research, please [cite our paper](https://doi.org/10.1093/bioinformatics/btag825).
+
+**TAFFISH Flow** · `rnaseq-denovo-assembly-flow` · `0.2.0-r1`
+
+📖 **Documentation** — Find installation instructions and package help on [TAFFISH Hub](https://taffish.github.io/en/apps/rnaseq-denovo-assembly-flow/0.2.0-r1/).
 
 **[Workflow](#workflow) · [Installation](#installation) · [Input Data](#input-data) · [Quick Start](#quick-start) · [Results](#results) · [Usage](#usage) · [Citation](#license-and-citation)**
 
